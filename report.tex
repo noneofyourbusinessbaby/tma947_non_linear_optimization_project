@@ -1,0 +1,369 @@
+\documentclass[a4paper]{article}
+
+% Packages
+\usepackage{float}
+\usepackage{amsmath,amssymb,graphicx,booktabs}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{multicol}
+\usepackage{multirow}
+\usepackage{xcolor}
+
+% Julia code formatting
+\lstdefinelanguage{Julia}%
+    {morekeywords={abstract,break,case,catch,const,continue,do,else,elseif,%
+            end,export,false,for,function,immutable,import,importall,in,let,%
+            local,macro,module,otherwise,quote,return,switch,true,try,type,%
+            typealias,using,while},%
+     sensitive=true,%
+     alsoother={\$},%
+     morecomment=[l]\#,%
+     morecomment=[n]{\#=}{=\#},%
+     morestring=[s]{"}{"},%
+     morestring=[m]{'}{'},%
+}[keywords,comments,strings]%
+
+\lstset{
+    language=Julia,
+    basicstyle=\ttfamily\footnotesize,
+    keywordstyle=\color{blue}\bfseries,
+    commentstyle=\color{green!60!black}\itshape,
+    stringstyle=\color{red},
+    identifierstyle=\color{black},
+    numberstyle=\tiny\color{gray},
+    numbers=left,
+    stepnumber=1,
+    numbersep=5pt,
+    showstringspaces=false,
+    breaklines=true,
+    frame=single,
+    rulecolor=\color{black!30},
+    backgroundcolor=\color{gray!5},
+    emphstyle=\color{purple}\bfseries,
+    tabsize=4,
+    captionpos=b
+}
+
+% Title page
+\title{\textbf{Planning of Electricity Production and Transmission} \\
+TMA947 / MMG621 – Nonlinear Optimization Project}
+\author{
+Elisabeth Nguyen, Nadine Hajj Hassan \\
+}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\newpage
+\begin{abstract}
+    This report presents a nonlinear optimization model for planning production and transmission of electricity in a simplified power grid. The problem is formulated as a nonlinear program (NLP) where the objective is to minimize the total cost of active power generation while satisfying consumer demand and respecting network physics. We implement the model in Julia using the JuMP modeling language with the Ipopt solver, and present results on generator schedules, reactive power, voltage levels, and transmission flows.
+\end{abstract}
+
+\newpage
+\tableofcontents
+
+\newpage
+\section{Introduction and Background}
+The purpose of this project is to formulate and solve a nonlinear optimization model for planning electricity generation and transmission in an alternating current (AC) power grid. In an AC power grid, the current continuously varies in direction and magnitude. Consequently, the flow of power depends on voltage magnitudes, the phase angles between nodes (generators and consumers) and the physical properties of the transmission lines. Because these relationships are nonlinear, a nonlinear optimization technique is required. The goal is to minimize the total cost of producing active power while meeting all physical grid constraints and consumer demand.\\
+
+\noindent In an electric grid, there are two main types of power that are essential: active and reactive power. Active power represents the electrical energy consumed by consumers while reactive power is the remaining portion of the electrical energy that circulates within the system and helps maintain voltage stability throughout the grid.\\
+
+\noindent This project focuses on a simplified version of the Swedish national grid, which is a large and complex system with many generators and transmission line in reality. The simplified network, shown in figure \ref{fig:simplified_grid} consists of 11 nodes, 15 transmission lines, 9 generators and 7 consumers. Each generator has specified costs and capacity limits for how much active and reactive power it can produce while each consumer uses a fixed amount of active power. The total available generation is 1.01 per unit(pu) and the total demand is 0.79 pu, making cost minimization achievable.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.3\textwidth]{simplified_grid .png}
+    \caption{Simplified power grid with 11 nodes and 15 transmission lines}
+    \label{fig:simplified_grid}
+\end{figure}
+
+
+
+
+\newpage
+\section{Mathematical Formulation}
+
+\subsection{Network representation}
+
+The electric transmission system is modeled as a connected undirected graph
+\[
+    \mathcal{G} = (\mathcal{N}, \mathcal{E}),
+\]
+where $\mathcal{N}$ denotes the set of nodes and $\mathcal{E} \subseteq \mathcal{N} \times \mathcal{N}$
+denotes the set of transmission lines (edges).
+Each node $k \in \mathcal{N}$ is a non-empty set in which one or several generators, consumers, or both may be located.
+Each edge $(k,\ell) \in \mathcal{E}$ corresponds to a transmission line that allows the flow of electric power between nodes $k$ and $\ell$.\\
+
+\noindent For each node $k \in \mathcal{N}$, we denote by $N(k)$ the set of neighboring nodes directly connected to $k$, i.e.
+\[
+    N(k) = \{\ell \in \mathcal{N} \;|\; (k,\ell) \in \mathcal{E}\}.
+\]
+Each transmission line $(k,\ell)\in\mathcal{E}$ is characterized by $g_{k\ell}$ and $b_{k\ell}$\footnote{They are the real and imaginary parts of the so-called shunt admittance, respectively.}.
+These parameters are symmetric, such that $g_{k\ell}=g_{\ell k}$ and $b_{k\ell}=b_{\ell k}$. In our problem we have a total of 11 nodes and 15 edges, thus we define $\mathcal{N} = \{1, 2, \ldots, 11\}$ and $|\mathcal{E}| = 15$. The edges of the graphs will be made more explicit throughout the report\footnote{cf. Figure~\ref{fig:power_flow_network} and Table~\ref{tab:line_flows}}.
+
+\subsection{Variables and parameters}
+
+\paragraph{Index sets and parameters.}
+Let $\mathcal{N}$ be the set of nodes and $\mathcal{E}$ the set of (undirected) edges as above.
+Let $G = \{G_i \mid i = 1, \ldots, 9\}$ be the set of generators and $C = \{C_i \mid i = 1, \ldots, 7\}$ the set of consumers. Let $n(i)\in\mathcal{N}$ denote the location of generator $i$.
+We define the following problem data (all assumed given from the project tables):
+\begin{itemize}
+    \item $\overline{P}_i$: maximum active power capacity of generator $G_i \in G$ [pu].
+    \item $\overline{Q}_i$: maximum reactive power magnitude of generator $G_i \in G$ [pu], set by the specification as
+          \[
+              \overline{Q}_i = 0.03\,\overline{P}_i.
+          \]
+    \item $c_i$: cost [SEK/pu] of active production for generator $G_i \in G$.
+    \item $D_k$: total active demand located at node $k \in \mathcal{N}$ [pu].
+\end{itemize}
+
+Tables \ref{tab:generators} and \ref{tab:consumers} summarize the generator and consumer data, respectively.
+
+\paragraph{Decision variables.}
+The decision variables are the quantities that the optimizer can control directly. They are loose and unknown quantities that we seek to determine to achieve the minimum cost.
+\begin{itemize}
+    \item $P_i$: active power produced by generator $G_i \in G$ such that $0 \le P_i \le \overline{P}_i$.
+    \item $Q_i$: reactive power produced (or absorbed) by generator $G_i \in G$ such that $-\overline{Q}_i \le Q_i \le \overline{Q}_i$.
+    \item $v_k$: voltage magnitude at node $k \in \mathcal{N}$ such that $0.98 \le v_k \le 1.02$.
+    \item $\theta_k$: voltage phase angle at node $k \in \mathcal{N}$ such that $-\pi \le \theta_k \le \pi$.
+    \item $p_{k\ell}, q_{k\ell}$: the active and reactive power flows on each transmission line $(k,\ell)$.
+
+\end{itemize}
+
+\noindent \textbf{The numerical data for generators and consumers}
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{lccc}
+        \hline
+        Generator & Location node & Maximum capacity [pu] & Energy production cost [SEK/pu] \\
+        \hline
+        $G_1$     & 2             & 0.02                  & 175                             \\
+        $G_2$     & 2             & 0.15                  & 100                             \\
+        $G_3$     & 2             & 0.08                  & 150                             \\
+        $G_4$     & 3             & 0.07                  & 150                             \\
+        $G_5$     & 4             & 0.04                  & 300                             \\
+        $G_6$     & 5             & 0.17                  & 350                             \\
+        $G_7$     & 7             & 0.17                  & 400                             \\
+        $G_8$     & 9             & 0.26                  & 300                             \\
+        $G_9$     & 9             & 0.05                  & 200                             \\
+        \hline
+    \end{tabular}
+    \caption{Details of the 9 generators including location, maximum capacity and production cost.}
+    \label{tab:generators}
+\end{table}
+
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{lcc}
+        \hline
+        Consumer & Location node & Demand active power [pu] \\
+        \hline
+        $C_1$    & 1             & 0.10                     \\
+        $C_2$    & 4             & 0.19                     \\
+        $C_3$    & 6             & 0.11                     \\
+        $C_4$    & 8             & 0.09                     \\
+        $C_5$    & 9             & 0.21                     \\
+        $C_6$    & 10            & 0.05                     \\
+        $C_7$    & 11            & 0.04                     \\
+        \hline
+    \end{tabular}
+    \caption{Details of 7 consumers, including their location and power demand.}
+    \label{tab:consumers}
+\end{table}
+
+
+\subsection{Power flow equations}
+
+For every oriented edge $(k,\ell) \in \mathcal{E}$,
+the active and reactive power flows from node $k$ to node $\ell$ are given by
+\begin{align}
+    p_{k\ell} & = v_k^2 g_{k\ell}
+    - v_k v_\ell g_{k\ell}\cos(\theta_k-\theta_\ell)
+    - v_k v_\ell b_{k\ell}\sin(\theta_k-\theta_\ell),
+    \label{eq:activeflow}            \\[4pt]
+    q_{k\ell} & = -\,v_k^2 b_{k\ell}
+    + v_k v_\ell b_{k\ell}\cos(\theta_k-\theta_\ell)
+    - v_k v_\ell g_{k\ell}\sin(\theta_k-\theta_\ell).
+    \label{eq:reactiveflow}
+\end{align}
+Since the network is lossy, in general $p_{k\ell} \neq -p_{\ell k}$ and $q_{k\ell} \neq -q_{\ell k}$.\\
+
+
+
+\noindent To ensure energy conservation at each node, the total inflow, outflow, generation, and demand must satisfy nodal balance equations.
+
+\paragraph{Active power balance.}
+For every node $k \in \mathcal{N}$,
+\begin{equation}
+    D_k \;=\;
+    \sum_{i:\,n(i)=k} P_i
+    \;+\;
+    \sum_{\ell \in N(k)} p_{k \ell}.
+    \label{eq:activebalance}
+\end{equation}
+That is, the total demand at node $k$ equals the sum of local active generation and the net incoming actfrom neighboring nodes.
+This formulation automatically accounts for any generator located at the same node as a consumer, since local power can be directly supplied without transmission.
+
+\paragraph{Reactive power balance.}
+Because consumers have no reactive demand, the reactive balance at each node is
+\begin{equation}
+    \sum_{i:\,n(i)=k} Q_i = \sum_{\ell \in N(k)} q_{k \ell}.
+    \label{eq:reactivebalance}
+\end{equation}
+
+\subsection{Objective function}
+
+The objective is to minimize the total cost of active power production:
+\begin{equation}
+    \min_{P, Q, v, \theta}
+    \quad
+    \sum_{i \in G} c_i P_i.
+    \label{eq:objective}
+\end{equation}
+Reactive power production or absorption does not incur any cost.
+
+\subsection{Complete nonlinear optimization problem}\label{sec:math_formulation}
+
+The complete nonlinear program (NLP) is thus
+\begin{align*}
+    \min_{P, Q, v, \theta} & \quad
+    \sum_{i \in G} c_i P_i                                                                                     \\[3pt]
+    \text{s.t.}            & \quad \text{Power flow equations \eqref{eq:activeflow}--\eqref{eq:reactiveflow}}, \\
+                           & \quad \text{Active balances \eqref{eq:activebalance}},                            \\
+                           & \quad \text{Reactive balances \eqref{eq:reactivebalance}},                        \\
+                           & \quad 0 \le P_i \le \overline{P}_i, \qquad G_i \in G,                             \\
+                           & \quad -\overline{Q}_i \le Q_i \le \overline{Q}_i, \qquad G_i \in G,               \\
+                           & \quad 0.98 \le v_k \le 1.02, \qquad k \in \mathcal{N},                            \\
+                           & \quad -\pi \le \theta_k \le \pi, \qquad k \in \mathcal{N}.
+\end{align*}
+
+\section{Implementation}
+The optimization model was implemented in Julia using the JuMP package and the nonlinear solver Ipopt. Initial guesses were set to $v_k=1.0$ and $\theta_k=0$ for all $k \in \mathcal{N}$. The full code is included in Appendix~\ref{app:code}.
+
+\section{Results}
+
+\subsection{Optimal Cost}
+The total cost of generation obtained was \textbf{183.24 SEK} to satisfy a total demand of \textbf{0.79} pu across the network.
+
+\subsection{Network Topology and Power Flows}
+
+Figure~\ref{fig:power_flow_network}\footnote{The figure was created with the help of the Networkx library in python} illustrates the complete solution of the optimization problem, showing the network topology and optimal power flows. The network consists of 11 nodes connected by 15 transmission lines, with 9 generators distributed across nodes 2, 3, 4, 5, 7, and 9, and consumers at nodes 1, 4, 6, 8, 9, 10, and 11.
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.95\textwidth]{power_flow_network_v2.pdf}
+    \caption{Network topology and optimal \textbf{active power flow} solution.
+        Nodes are colored according to their function: green for generators, red for consumers, and purple for mixed nodes.
+        Line thickness is proportional to the magnitude of active power flow $|p_{k\ell}|$.
+        Flow values on the edges show the net active power transfer in per unit (pu).
+        The direction of flow follows the sign convention: a positive value $p_{k\ell} > 0$ indicates that active power flows
+        from node $k$ to node $\ell$, whereas a negative value corresponds to flow in the opposite direction.}
+    \label{fig:power_flow_network}
+\end{figure}
+
+
+\begin{figure}[h!]
+    \centering
+    \includegraphics[width=0.95\textwidth]{power_flow_network_reactive.pdf}
+    \caption{
+        Network topology and optimal \textbf{reactive power flow} solution.
+        Nodes are colored according to their function: green for generators, red for consumers, and purple for mixed nodes.
+        Line thickness is proportional to the magnitude of reactive power flow $|q_{k\ell}|$.
+        Flow values on the edges show the net reactive power exchange in per unit (pu).
+        A positive value $q_{k\ell} > 0$ indicates reactive power flowing from node $k$ to node $\ell$,
+        while a negative value indicates flow in the reverse direction.}
+    \label{fig:reactive_power_flow_network}
+\end{figure}
+
+
+\pagebreak
+\clearpage
+
+\subsection{Generation Levels}
+Table~\ref{tab:gen} shows active and reactive power for each generator. Table \ref{tab:consumers} shows the demand at each consumer node.
+
+\input{generators_table.tex}
+\noindent Table \ref{tab:gen} shows that most generators operate at their maximum capacity. The cheapest generators are prioritized for use, while the more expensive generators, such as $G_6$ and $G_7$, are used less or not at all.The reactive power outputs are small in magnitude, which aligns with their function of maintaining voltage stability across the network. Overall, these results indicate that the model successfully minimizes total production cost while satisfying the physical constraints of the power grid.
+
+\subsection{Voltages and Angles}
+Node voltages remained within the specified limits (0.98\textendash{}1.02 pu) and same goes for the angles (between $-\pi$ and $\pi$), as shown in Table~\ref{tab:nodes}. These results confirm that the optimized solution satisfies the network's physical constraints and results in stable operation.
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{c|cc}
+        \toprule
+        \multirow{2}{*}{Node} & \multicolumn{2}{c}{Variables (Optimal)}                          \\
+        \cmidrule(lr){2-3}
+                              & Voltage $v_k$ [pu]                      & Angle $\theta_k$ [rad] \\
+        \midrule
+        1                     & 1.0192                                  & 0.0029                 \\
+        2                     & 1.0200                                  & 0.0074                 \\
+        3                     & 1.0195                                  & 0.0035                 \\
+        4                     & 1.0178                                  & -0.0053                \\
+        5                     & 1.0180                                  & -0.0018                \\
+        6                     & 1.0175                                  & -0.0064                \\
+        7                     & 1.0179                                  & -0.0029                \\
+        8                     & 1.0172                                  & -0.0039                \\
+        9                     & 1.0194                                  & 0.0021                 \\
+        10                    & 1.0191                                  & 0.0015                 \\
+        11                    & 1.0193                                  & 0.0029                 \\
+        \bottomrule
+    \end{tabular}
+    \caption{Node voltages and angles at optimum (decision variables).}
+    \label{tab:nodes}
+\end{table}
+
+
+\subsection{Line flows}
+Table~\ref{tab:line_flows} summarizes the active and reactive power flows on each transmission line.
+\input{line_flows_table.tex}
+
+\input{node_voltages_table.tex}
+
+\section{Analysis of Problem Structure and Solution Quality}
+
+The optimization problem is \emph{nonconvex}. Although the cost function, linear in the active powers, is convex, the nonlinear AC power-flow equalities make the feasible set nonconvex. In particular, the power balance equations contain terms of the form $v_k v_\ell \cos(\theta_k - \theta_\ell)$ and $v_k v_\ell \sin(\theta_k - \theta_\ell)$, which involve trigonometric functions of the voltage angles $\theta_k, \theta_\ell$. Consequently, standard nonlinear programming solvers, such as IPOPT, can only guarantee convergence to a point satisfying the Karush\textendash{}Kuhn\textendash{}Tucker (KKT) conditions second-order sufficient conditions for local optimality, but not necessarily to a global optimum.  In other words, satisfying the KKT conditions is necessary but \emph{not sufficient} to ensure global optimality in this nonconvex setting.
+
+\vspace{1em}
+\noindent In our case, the solver terminated with the status \texttt{LOCALLY\_SOLVED}, indicating that a local minimum was found. Both the first-order KKT conditions and the second-order sufficient conditions for local optimality are satisfied.
+
+
+\pagebreak
+\section{Acknowledgments}
+
+\subsection{Use of AI Tools and External Resources}
+
+For this project report, we utilized several AI-assisted tools and resources:
+
+\paragraph{Writing and Formatting.}
+ChatGPT was used to assist with the writing, structuring, and formatting of this report, particularly for ensuring clarity and proper \LaTeX\ formatting.
+
+\paragraph{Programming Assistance.}
+GitHub Copilot provided assistance with Julia-related bugs. Notably, it helped resolve issues related to the use of functions in constraints (the specific section where this was applied is indicated in the code in Appendix~\ref{app:code}).
+
+\paragraph{Documentation and Data Structures.}
+The Julia documentation was consulted for implementing data structures not featured in the course tutorial, such as dictionaries for building the network graph representation.
+
+\paragraph{Data Export and Visualization.}
+GitHub Copilot assisted in writing code to export optimization results into JSON files, which were subsequently used to generate \LaTeX\ tables and network visualizations using Python's NetworkX library.
+
+\paragraph{Collaboration.}
+Discussions with colleagues helped identify mistakes in the initial problem formulation.
+
+\clearpage
+
+
+\pagebreak
+\appendix
+\section{Julia Implementation}
+\label{app:code}
+\lstinputlisting[language=Julia,caption={Julia implementation of the power flow optimization model}]{main.jl}
+
+\end{document}
